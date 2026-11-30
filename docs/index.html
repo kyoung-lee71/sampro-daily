@@ -1,1 +1,186 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>삼프로TV 일일 분석</title>
+<style>
+  :root { --bg:#fafafa; --fg:#1d1d1f; --muted:#6b6b72; --card:#ffffff; --line:#dcdce0; --accent:#c8102e; --warn:#8a5a00; --warnbg:#fff4dc; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16161a; --fg:#ececf1; --muted:#9a9aa5; --card:#1f1f25; --line:#35353d; --accent:#ff5470; --warn:#f0c36a; --warnbg:#3a2f14; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:-apple-system,"Apple SD Gothic Neo","Malgun Gothic",sans-serif; line-height:1.7; }
+  main { max-width:760px; margin:0 auto; padding:16px; padding-top:max(16px, env(safe-area-inset-top)); padding-bottom:max(40px, env(safe-area-inset-bottom)); }
+  h1 { font-size:1.3rem; margin:8px 0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:14px; }
+  label { display:block; font-size:.85rem; color:var(--muted); margin:10px 0 4px; }
+  select, input[type=password] { width:100%; font-size:1rem; padding:12px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--fg); }
+  button { font-size:1rem; padding:12px 18px; border:0; border-radius:10px; background:var(--accent); color:#fff; cursor:pointer; margin-top:12px; width:100%; }
+  .row { display:flex; align-items:center; gap:8px; margin-top:10px; font-size:.9rem; color:var(--muted); }
+  .err { color:var(--accent); margin-top:8px; font-size:.9rem; }
+  .hidden { display:none; }
+  .meta { color:var(--muted); font-size:.85rem; margin-bottom:12px; }
+  .note { background:var(--warnbg); color:var(--warn); border-radius:10px; padding:10px 12px; font-size:.9rem; margin:10px 0; }
+  #view h2 { font-size:1.15rem; margin:0 0 6px; }
+  #body h2,#body h3,#body h4,#body h5 { margin:1.4em 0 .4em; line-height:1.4; }
+  #body h2 { font-size:1.1rem; } #body h3 { font-size:1.02rem; } #body h4,#body h5 { font-size:.95rem; }
+  #body p { margin:.5em 0; } #body ul,#body ol { padding-left:1.3em; margin:.4em 0; }
+  #body code { background:var(--bg); padding:1px 5px; border-radius:4px; }
+  #body hr { border:0; border-top:1px solid var(--line); margin:1.2em 0; }
+  .tw { overflow-x:auto; } table { border-collapse:collapse; font-size:.9rem; margin:.6em 0; }
+  th,td { border:1px solid var(--line); padding:6px 9px; text-align:left; vertical-align:top; }
+  th { background:var(--bg); }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>📺 삼프로TV 일일 분석</h1>
 
+  <section id="login" class="card">
+    <label for="pw">비밀번호</label>
+    <input id="pw" type="password" autocomplete="current-password">
+    <div class="row"><input id="remember" type="checkbox"><label for="remember" style="margin:0">이 기기에서 비밀번호 기억하기</label></div>
+    <button id="openBtn">열기</button>
+    <div id="loginErr" class="err"></div>
+  </section>
+
+  <section id="app" class="hidden">
+    <div class="card">
+      <label for="daySel">날짜 (전날 17:00 ~ 당일 17:00 업로드분)</label>
+      <select id="daySel"></select>
+      <label for="vidSel">영상 제목</label>
+      <select id="vidSel"></select>
+    </div>
+    <div id="notes"></div>
+    <article id="view" class="card hidden">
+      <h2 id="vTitle"></h2>
+      <div class="meta" id="vMeta"></div>
+      <div id="body"></div>
+    </article>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let ARCHIVE = null, BLOB = null;
+
+function b64(s){ const bin=atob(s); const a=new Uint8Array(bin.length); for(let i=0;i<bin.length;i++) a[i]=bin.charCodeAt(i); return a; }
+
+async function decrypt(blob, password){
+  const enc = new TextEncoder();
+  const keyMat = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name:"PBKDF2", salt:b64(blob.salt), iterations:blob.iter, hash:"SHA-256" },
+    keyMat, { name:"AES-GCM", length:256 }, false, ["decrypt"]);
+  const plain = await crypto.subtle.decrypt({ name:"AES-GCM", iv:b64(blob.iv) }, key, b64(blob.data));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+/* ---- 간단한 마크다운 → HTML (모든 글자를 먼저 안전하게 처리) ---- */
+function esc(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function inline(s){
+  s = esc(s);
+  s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*])\*(?!\s)([^*]+?)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  return s;
+}
+function md(text){
+  const lines = text.replace(/\r/g,"").split("\n");
+  let html = "", i = 0, list = null;
+  const closeList = () => { if(list){ html += "</"+list+">"; list = null; } };
+  const isRow = l => /^\s*\|.*\|\s*$/.test(l);
+  const cells = l => l.trim().replace(/^\||\|$/g,"").split("|").map(c => c.trim());
+  while(i < lines.length){
+    const line = lines[i];
+    if(isRow(line) && i+1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i+1])){
+      closeList();
+      const head = cells(line); i += 2;
+      let t = "<div class='tw'><table><thead><tr>" + head.map(h => "<th>"+inline(h)+"</th>").join("") + "</tr></thead><tbody>";
+      while(i < lines.length && isRow(lines[i])){ t += "<tr>" + cells(lines[i]).map(c => "<td>"+inline(c)+"</td>").join("") + "</tr>"; i++; }
+      html += t + "</tbody></table></div>";
+      continue;
+    }
+    let m;
+    if((m = line.match(/^(#{1,6})\s+(.*)$/))){ closeList(); const n = Math.min(m[1].length+1, 6); html += "<h"+n+">"+inline(m[2])+"</h"+n+">"; }
+    else if((m = line.match(/^\s*[-*•]\s+(.*)$/))){ if(list !== "ul"){ closeList(); html += "<ul>"; list = "ul"; } html += "<li>"+inline(m[1])+"</li>"; }
+    else if((m = line.match(/^\s*\d+[.)]\s+(.*)$/))){ if(list !== "ol"){ closeList(); html += "<ol>"; list = "ol"; } html += "<li>"+inline(m[1])+"</li>"; }
+    else if(/^\s*---+\s*$/.test(line)){ closeList(); html += "<hr>"; }
+    else if(line.trim() === ""){ closeList(); }
+    else { closeList(); html += "<p>"+inline(line)+"</p>"; }
+    i++;
+  }
+  closeList();
+  return html;
+}
+
+/* ---- 화면 ---- */
+function fillDays(){
+  const keys = Object.keys(ARCHIVE.days).sort().reverse();
+  $("daySel").innerHTML = keys.map(k => {
+    const d = ARCHIVE.days[k];
+    return "<option value='"+k+"'>"+k+" ("+d.window+") · "+d.videos.length+"개</option>";
+  }).join("");
+  fillVideos();
+}
+function fillVideos(){
+  const d = ARCHIVE.days[$("daySel").value];
+  const mark = s => s === "ok" ? "" : "⚠ ";
+  $("vidSel").innerHTML = d.videos.length
+    ? d.videos.map((v,i) => "<option value='"+i+"'>"+mark(v.status)+"["+v.published.slice(11,16)+"] "+esc(v.title)+"</option>").join("")
+    : "<option value=''>(분석된 영상이 없습니다)</option>";
+  $("notes").innerHTML = d.notes.map(n => "<div class='note'>"+esc(n)+"</div>").join("");
+  showVideo();
+}
+function showVideo(){
+  const d = ARCHIVE.days[$("daySel").value];
+  const v = d.videos[+$("vidSel").value];
+  if(!v){ $("view").classList.add("hidden"); return; }
+  $("view").classList.remove("hidden");
+  $("vTitle").textContent = v.title;
+  $("vMeta").innerHTML = esc(v.published.replace("T"," ")) + " 업로드 · <a href='"+esc(v.url)+"' target='_blank' rel='noopener'>유튜브에서 보기</a>";
+  $("body").innerHTML = v.status === "ok" ? md(v.analysis) : "<div class='note'>"+esc(v.error || "분석되지 않았습니다.")+"</div>";
+  window.scrollTo({ top:0 });
+}
+
+async function tryOpen(password, remember){
+  $("loginErr").textContent = "";
+  try{
+    ARCHIVE = await decrypt(BLOB, password);
+  }catch(e){
+    $("loginErr").textContent = "비밀번호가 맞지 않습니다.";
+    try{ localStorage.removeItem("sp_pw"); }catch(_){}
+    return false;
+  }
+  try{ if(remember) localStorage.setItem("sp_pw", password); }catch(_){}
+  $("login").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  fillDays();
+  return true;
+}
+
+async function init(){
+  try{
+    const r = await fetch("archive.enc.json?t=" + Date.now());
+    if(!r.ok) throw new Error("no file");
+    BLOB = await r.json();
+  }catch(e){
+    $("loginErr").textContent = "아직 저장된 분석 결과가 없습니다. 첫 자동 분석이 끝난 뒤에 다시 열어 주세요.";
+    $("openBtn").disabled = true;
+    return;
+  }
+  $("openBtn").onclick = () => tryOpen($("pw").value, $("remember").checked);
+  $("pw").addEventListener("keydown", e => { if(e.key === "Enter") $("openBtn").click(); });
+  $("daySel").onchange = fillVideos;
+  $("vidSel").onchange = showVideo;
+  let saved = null;
+  try{ saved = localStorage.getItem("sp_pw"); }catch(_){}
+  if(saved){ $("remember").checked = true; tryOpen(saved, true); }
+}
+init();
+</script>
+</body>
+</html>
