@@ -2,11 +2,12 @@ name: daily-analysis
 
 on:
   schedule:
-    - cron: "30 6 * * *"
+    # UTC 17:17 = 한국시간 다음날 새벽 02:17 (정각을 피해 지연/누락을 줄임)
+    - cron: "17 17 * * *"
   workflow_dispatch:
     inputs:
       window_end:
-        description: "test only: window end time in KST, e.g. 2026-11-30 17:00. Leave empty for auto"
+        description: "test only: end of the analyzed day in KST, e.g. 2026-12-01 00:00 (analyzes 11/30 00:00~24:00). Leave empty for auto (= yesterday)"
         required: false
         default: ""
 
@@ -32,15 +33,18 @@ jobs:
         run: pip install google-genai cryptography
 
       - name: Analyze new videos
+        timeout-minutes: 270
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SITE_PASSWORD: ${{ secrets.SITE_PASSWORD }}
           WINDOW_END: ${{ github.event.inputs.window_end }}
         run: python analyze.py
 
+      # 분석이 실패하거나 취소돼도, 그때까지 저장된 결과는 반드시 올립니다.
       - name: Save results to the repository
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/archive.enc.json
-          git diff --staged --quiet || (git commit -m "daily analysis" && git push)
+          git diff --staged --quiet || (git commit -m "daily analysis" && git pull --rebase origin main && git push)
