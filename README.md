@@ -1,0 +1,2 @@
+# sampro-daily
+daily
