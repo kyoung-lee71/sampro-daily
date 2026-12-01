@@ -5,6 +5,7 @@
 import base64
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -29,7 +30,10 @@ MODELS = [
 ]
 FPS = 0.05  # 20초에 화면 1장만 확인 (사실상 음성 위주, 계산량 절약)
 BUDGET_SEC = 8 * 3600  # 무료 한도: 하루 영상 8시간 (넘기 전에 멈춤)
-BUSY_WAITS = [30, 60, 120]  # 서버 혼잡(503) 시 재시도 전 대기 시간(초)
+BUSY_COOLDOWN = 120  # 서버 혼잡(503)이 난 모델은 이 시간(초) 동안 쉬게 하고, 그 사이에 다른 모델을 씁니다
+QUOTA_COOLDOWN = 70  # 분당 한도(429)가 난 모델의 기본 휴식 시간(초). 서버가 알려준 대기 시간이 있으면 그것을 따릅니다
+QUOTA_HITS_LIMIT = 3  # 한 영상에서 같은 모델이 분당 한도로 이만큼 실패하면, 그 영상에는 그 모델을 더 쓰지 않음
+VIDEO_MAX_WAIT = 20 * 60  # 영상 하나에 쓰는 최대 대기 시간(초). 넘으면 그 영상은 포기하고 다음 실행으로 미룹니다
 BUSY_STREAK_LIMIT = 3  # 서버 혼잡으로 연속 이 개수만큼 실패하면 이번 실행은 중단 (다음 실행에서 재시도)
 ARCHIVE_PATH = "docs/archive.enc.json"
 KDF_ITER = 600_000
@@ -206,35 +210,78 @@ def is_busy(e):
     return "503" in m or "UNAVAILABLE" in m
 
 
+# 한 번의 실행 동안 모델 상태를 기억해, 안 되는 모델에 시간을 낭비하지 않습니다.
+DEAD_MODELS = set()  # 오늘 할당량이 끝난 모델 (이번 실행에서는 더 쓰지 않음)
+MODEL_COOL = {}  # 모델 -> 이 시각(time.time())까지 쉬게 하는 모델
+LAST_OK = [None]  # 마지막으로 성공한 모델 (다음 영상에서 가장 먼저 시도)
+
+
+def is_daily_quota(e):
+    m = str(e)
+    return "PerDay" in m or "per day" in m.lower()
+
+
+def retry_seconds(e):
+    """429 오류 메시지에 서버가 알려준 대기 시간이 있으면 초 단위로 돌려줍니다."""
+    m = re.search(r"retry in ([0-9.]+)s", str(e)) or re.search(r"retryDelay['\"]?\s*:\s*['\"]?([0-9.]+)s", str(e))
+    return float(m.group(1)) if m else None
+
+
+def model_order():
+    first = LAST_OK[0]
+    return ([first] if first in MODELS else []) + [m for m in MODELS if m != first]
+
+
 def analyze(client, video_id):
+    """영상 하나를 분석합니다. 모델이 바쁘거나 한도에 걸리면 기다리지 않고 바로 다른 모델로 넘어가고,
+    모든 모델이 쉬는 중일 때만 가장 빨리 돌아오는 모델까지 기다립니다."""
+    deadline = time.time() + VIDEO_MAX_WAIT
+    skip = set()  # 이 영상에서만 쓰지 않을 모델
+    quota_hits = {}
     last = None
-    for model in MODELS:
-        for use_fps in (True, False):  # 화면 줄이기 설정이 거부되면 기본 설정으로
-            kind = None
-            for attempt in range(len(BUSY_WAITS) + 1):
+    while True:
+        usable = [m for m in model_order() if m not in DEAD_MODELS and m not in skip]
+        if not usable or time.time() > deadline:
+            break
+        now = time.time()
+        ready = [m for m in usable if MODEL_COOL.get(m, 0) <= now]
+        if not ready:
+            wake = min(MODEL_COOL[m] for m in usable)
+            if wake > deadline:
+                break
+            wait = max(1.0, wake - now)
+            log(f"  모든 모델이 잠시 쉬는 중, {wait:.0f}초 후 다시 시도")
+            time.sleep(wait)
+            continue
+        for model in ready:
+            for use_fps in (True, False):  # 화면 줄이기 설정이 거부되면 기본 설정으로
                 try:
-                    return call_model(client, model, video_id, use_fps)
+                    result = call_model(client, model, video_id, use_fps)
+                    LAST_OK[0] = model
+                    return result
                 except Exception as e:
                     last = e
                     if is_quota(e):
-                        kind = "quota"
-                        if attempt < 2:
-                            log(f"  한도 오류, 65초 후 재시도 ({model})")
-                            time.sleep(65)
-                            continue
-                    elif is_busy(e):
-                        kind = "busy"
-                        if attempt < len(BUSY_WAITS):
-                            wait = BUSY_WAITS[attempt]
-                            log(f"  서버 혼잡, {wait}초 후 재시도 ({model})")
-                            time.sleep(wait)
-                            continue
-                    else:
-                        kind = "other"
-                    break
-            if kind in ("quota", "busy"):
-                break  # 같은 모델을 더 두드리지 않고 다음 모델로
-    raise last
+                        if is_daily_quota(e):
+                            DEAD_MODELS.add(model)
+                            log(f"  일일 한도 소진: {model} 은(는) 이번 실행에서 제외")
+                        else:
+                            wait = min(max(retry_seconds(e) or QUOTA_COOLDOWN, 10) + 2, 180)
+                            MODEL_COOL[model] = time.time() + wait
+                            quota_hits[model] = quota_hits.get(model, 0) + 1
+                            if quota_hits[model] >= QUOTA_HITS_LIMIT:
+                                skip.add(model)
+                            log(f"  분당 한도: {model} 을(를) {wait:.0f}초 쉬게 하고 다음 모델 시도")
+                        break
+                    if is_busy(e):
+                        MODEL_COOL[model] = time.time() + BUSY_COOLDOWN
+                        log(f"  서버 혼잡: {model} 을(를) {BUSY_COOLDOWN}초 쉬게 하고 다음 모델 시도")
+                        break
+                    if use_fps:
+                        continue  # 기본 설정으로 한 번 더
+                    skip.add(model)
+                    log(f"  {model} 오류: {str(e)[:120]}")
+    raise last or RuntimeError("분석에 사용할 수 있는 모델이 없습니다")
 
 
 # ====================== 메인 ======================
