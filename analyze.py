@@ -9,6 +9,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
@@ -37,6 +38,7 @@ VIDEO_MAX_WAIT = 20 * 60  # 영상 하나에 쓰는 최대 대기 시간(초). �
 BUSY_STREAK_LIMIT = 3  # 서버 혼잡으로 연속 이 개수만큼 실패하면 이번 실행은 중단 (다음 실행에서 재시도)
 ARCHIVE_PATH = "docs/archive.enc.json"
 KDF_ITER = 600_000
+KEEP_DAYS = 7  # 최근 이 일수만 보관하고, 더 오래된 날짜는 삭제합니다
 # ================================================
 
 KST = ZoneInfo("Asia/Seoul")
@@ -102,6 +104,17 @@ def load_archive(password):
         sys.exit(1)
 
 
+def prune_archive(archive):
+    """KEEP_DAYS 보다 오래된 날짜를 삭제합니다. (오늘 기준 어제부터 7일치 보관)"""
+    today = datetime.now(KST).replace(hour=0, minute=0, second=0, microsecond=0)
+    oldest = (today - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
+    old = [k for k in archive["days"] if k < oldest]
+    for k in old:
+        del archive["days"][k]
+    if old:
+        log(f"{KEEP_DAYS}일이 지난 기록 삭제: {', '.join(sorted(old))}")
+
+
 def save_archive(archive, password):
     for day in archive["days"].values():
         day["videos"].sort(key=lambda v: v["published"])
@@ -111,16 +124,50 @@ def save_archive(archive, password):
 
 
 # ====================== 기간 / 영상 목록 ======================
-def get_window():
-    """(시작, 끝) = 전날 00:00 ~ 당일 00:00 (한국시간). 즉 '어제 하루'.
-    새벽 2시에 실행하든 낮에 수동 실행하든 항상 어제 하루를 분석합니다.
-    테스트용으로 WINDOW_END(예: 2026-12-01 00:00)를 주면 그 시각까지의 하루를 분석합니다."""
+def get_windows():
+    """[(시작, 끝), ...] 최신순. 첫 번째가 '어제 하루'(한국시간 00:00~24:00)이고,
+    그 앞 날짜들도 LOOKBACK_DAYS 만큼 다시 확인해 빠진 영상을 채웁니다.
+    테스트용으로 WINDOW_END(예: 2026-12-01 00:00)를 주면 그 시각을 기준으로 합니다."""
     override = os.environ.get("WINDOW_END", "").strip()
     if override:
         end = datetime.strptime(override, "%Y-%m-%d %H:%M").replace(tzinfo=KST)
     else:
         end = datetime.now(KST).replace(hour=0, minute=0, second=0, microsecond=0)
-    return end - timedelta(days=1), end
+    try:
+        n = max(1, int(os.environ.get("LOOKBACK_DAYS", "4") or 4))
+    except ValueError:
+        n = 4
+    return [(end - timedelta(days=i + 1), end - timedelta(days=i)) for i in range(n)]
+
+
+def fetch_api(api_key, earliest):
+    """YouTube Data API로 업로드 목록을 가져옵니다 (15개 제한 없음). earliest 보다 오래된 영상까지 내려가면 멈춥니다."""
+    uploads = "UU" + CHANNEL_ID[2:]  # 채널의 '업로드' 재생목록
+    videos, token = [], None
+    for _ in range(10):  # 최대 500개
+        params = {"part": "snippet,contentDetails", "playlistId": uploads, "maxResults": 50, "key": api_key}
+        if token:
+            params["pageToken"] = token
+        url = "https://www.googleapis.com/youtube/v3/playlistItems?" + urllib.parse.urlencode(params)
+        with urllib.request.urlopen(url, timeout=20) as r:
+            data = json.load(r)
+        for it in data.get("items", []):
+            pub = it.get("contentDetails", {}).get("videoPublishedAt")
+            if not pub:  # 비공개/삭제된 영상
+                continue
+            vid = it["contentDetails"]["videoId"]
+            videos.append(
+                {
+                    "id": vid,
+                    "title": it["snippet"].get("title") or "(제목 없음)",
+                    "published": datetime.fromisoformat(pub).astimezone(KST),
+                    "link": f"https://www.youtube.com/watch?v={vid}",
+                }
+            )
+        token = data.get("nextPageToken")
+        if not token or (videos and min(v["published"] for v in videos) < earliest):
+            break
+    return videos
 
 
 def fetch_feed():
@@ -288,100 +335,122 @@ def analyze(client, video_id):
 def main():
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     password = os.environ.get("SITE_PASSWORD", "").strip()
+    yt_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
     if not api_key or not password:
         log("오류: GEMINI_API_KEY 와 SITE_PASSWORD 가 GitHub Secrets에 등록되어 있어야 합니다.")
         sys.exit(1)
 
-    start, end = get_window()
-    day_key = start.strftime("%Y-%m-%d")  # 분석 대상 날짜(어제)로 저장
-    label = f"{start:%m/%d %H:%M} ~ {end:%m/%d %H:%M}"
-    log(f"분석 기간(한국시간): {label}")
-
+    windows = get_windows()  # 최신(어제) -> 과거 순
     archive = load_archive(password)
-    day = archive["days"].setdefault(day_key, {"window": label, "notes": [], "videos": []})
-    day["window"] = label
-    day["notes"] = []
+    prune_archive(archive)
 
-    feed = fetch_feed()
-    in_window = [v for v in feed if start <= v["published"] < end]
-    if len(feed) >= 15 and min(v["published"] for v in feed) >= start:
-        day["notes"].append("유튜브 목록은 최신 약 15개까지만 제공되어, 이 기간 초반 영상이 빠졌을 수 있습니다.")
-
-    candidates = []
-    shorts = 0
-    for v in sorted(in_window, key=lambda x: x["published"]):
-        if is_short(v):
-            shorts += 1
-        else:
-            candidates.append(v)
-    if shorts:
-        log(f"쇼츠 {shorts}개 제외")
-    if not candidates:
-        day["notes"].append("이 기간에 분석할 새 영상이 없습니다.")
-
-    done = {x["id"]: x for x in day["videos"] if x["status"] == "ok"}
-    # 다른 날짜 항목에서 이미 분석된 영상도 중복 분석하지 않도록 모아 둡니다.
-    analyzed_ids = {x["id"] for d in archive["days"].values() for x in d["videos"] if x["status"] == "ok"}
-    used_sec = sum(x.get("video_sec", 0) for x in done.values())
-    quota_stop = False
-    busy_stop = False
-    busy_streak = 0
+    # 영상 목록: API 키가 있으면 API(전체), 없거나 실패하면 RSS(최신 15개)
+    feed, full_list = None, False
+    if yt_key:
+        try:
+            feed = fetch_api(yt_key, windows[-1][0])
+            full_list = True
+            log(f"YouTube API로 영상 {len(feed)}개 목록 확인")
+        except Exception as e:
+            log(f"YouTube API 실패, RSS로 대체합니다: {str(e)[:150]}")
+    if feed is None:
+        feed = fetch_feed()
+        log(f"RSS로 영상 {len(feed)}개 목록 확인 (최신 약 15개까지만 제공)")
+    feed_oldest = min((v["published"] for v in feed), default=None)
 
     from google import genai
 
     client = genai.Client(api_key=api_key)
 
-    for v in candidates:
-        if v["id"] in analyzed_ids:
-            log(f"이미 분석됨, 건너뜀: {v['title']}")
-            continue
-        entry = {
-            "id": v["id"],
-            "title": v["title"],
-            "published": v["published"].isoformat(timespec="minutes"),
-            "url": f"https://www.youtube.com/watch?v={v['id']}",
-            "status": "ok",
-            "analysis": "",
-            "error": "",
-            "video_sec": 0,
-        }
-        if busy_stop:
-            entry["status"] = "limit"
-            entry["error"] = "Google 서버가 계속 혼잡해 분석하지 못했습니다. 다음 실행 때 자동으로 다시 시도합니다."
-        elif quota_stop or used_sec >= BUDGET_SEC:
-            entry["status"] = "limit"
-            entry["error"] = "무료 한도(하루 영상 8시간)를 넘을 수 있어 분석하지 않았습니다."
-        else:
-            log(f"분석 중: {v['title']}")
-            try:
-                text, usage = analyze(client, v["id"])
-                entry["analysis"] = text
-                entry["video_sec"] = round(usage["audio_sec"])
-                used_sec += usage["audio_sec"]
-                busy_streak = 0
-                log(f"  완료 (토큰 {usage['total']:,}, 영상 약 {usage['audio_sec'] / 60:.0f}분)")
-            except Exception as e:
-                if is_quota(e):
-                    quota_stop = True
-                    entry["status"] = "limit"
-                    entry["error"] = "무료 사용 한도에 도달해 분석하지 못했습니다."
-                else:
-                    entry["status"] = "failed"
-                    entry["error"] = str(e)[:300]
-                    if is_busy(e):
-                        busy_streak += 1
-                        if busy_streak >= BUSY_STREAK_LIMIT:
-                            busy_stop = True
-                            log(f"  서버 혼잡이 {busy_streak}번 연속이라 남은 영상은 다음 실행으로 미룹니다.")
-                    else:
-                        busy_streak = 0
-                log(f"  실패: {entry['error']}")
-        day["videos"] = [x for x in day["videos"] if x["id"] != v["id"]] + [entry]
-        save_archive(archive, password)  # 영상 하나 끝날 때마다 바로 저장 (중간에 멈춰도 결과 보존)
+    analyzed_ids = {x["id"] for d in archive["days"].values() for x in d["videos"] if x["status"] == "ok"}
+    used_sec = 0.0
+    quota_stop = False
+    busy_stop = False
+    busy_streak = 0
 
+    for idx, (start, end) in enumerate(windows):
+        day_key = start.strftime("%Y-%m-%d")
+        label = f"{start:%m/%d %H:%M} ~ {end:%m/%d %H:%M}"
+        # 이 날 전체가 목록에 들어있는지 (RSS는 오래된 날짜를 덮지 못할 수 있음)
+        covered = full_list or len(feed) < 15 or (feed_oldest is not None and feed_oldest <= start)
+        if not covered and idx > 0:
+            log(f"{label}: 목록이 이 날짜까지 닿지 않아 건너뜀 (기존 기록 유지)")
+            continue
+        log(f"분석 기간(한국시간): {label}")
+
+        day = archive["days"].setdefault(day_key, {"window": label, "notes": [], "videos": []})
+        day["window"] = label
+        day["notes"] = []
+        if not covered:
+            day["notes"].append("유튜브 목록은 최신 약 15개까지만 제공되어, 이 기간 초반 영상이 빠졌을 수 있습니다.")
+
+        in_window = [v for v in feed if start <= v["published"] < end]
+        candidates = []
+        shorts = 0
+        for v in sorted(in_window, key=lambda x: x["published"]):
+            if v["id"] in analyzed_ids:
+                continue  # 이미 분석됨 (쇼츠 판별 요청도 아낌)
+            if is_short(v):
+                shorts += 1
+            else:
+                candidates.append(v)
+        if shorts:
+            log(f"  쇼츠 {shorts}개 제외")
+        if not candidates and not day["videos"]:
+            day["notes"].append("이 기간에 분석할 새 영상이 없습니다.")
+
+        for v in candidates:
+            entry = {
+                "id": v["id"],
+                "title": v["title"],
+                "published": v["published"].isoformat(timespec="minutes"),
+                "url": f"https://www.youtube.com/watch?v={v['id']}",
+                "status": "ok",
+                "analysis": "",
+                "error": "",
+                "video_sec": 0,
+            }
+            if busy_stop:
+                entry["status"] = "limit"
+                entry["error"] = "Google 서버가 계속 혼잡해 분석하지 못했습니다. 다음 실행 때 자동으로 다시 시도합니다."
+            elif quota_stop or used_sec >= BUDGET_SEC:
+                entry["status"] = "limit"
+                entry["error"] = "무료 한도(하루 영상 8시간)를 넘을 수 있어 분석하지 않았습니다."
+            else:
+                log(f"분석 중: {v['title']}")
+                try:
+                    text, usage = analyze(client, v["id"])
+                    entry["analysis"] = text
+                    entry["video_sec"] = round(usage["audio_sec"])
+                    used_sec += usage["audio_sec"]
+                    busy_streak = 0
+                    analyzed_ids.add(v["id"])
+                    log(f"  완료 (토큰 {usage['total']:,}, 영상 약 {usage['audio_sec'] / 60:.0f}분)")
+                except Exception as e:
+                    if is_quota(e):
+                        quota_stop = True
+                        entry["status"] = "limit"
+                        entry["error"] = "무료 사용 한도에 도달해 분석하지 못했습니다."
+                    else:
+                        entry["status"] = "failed"
+                        entry["error"] = str(e)[:300]
+                        if is_busy(e):
+                            busy_streak += 1
+                            if busy_streak >= BUSY_STREAK_LIMIT:
+                                busy_stop = True
+                                log(f"  서버 혼잡이 {busy_streak}번 연속이라 남은 영상은 다음 실행으로 미룹니다.")
+                        else:
+                            busy_streak = 0
+                    log(f"  실패: {entry['error']}")
+            day["videos"] = [x for x in day["videos"] if x["id"] != v["id"]] + [entry]
+            save_archive(archive, password)  # 영상 하나 끝날 때마다 바로 저장
+
+        ok = sum(1 for x in day["videos"] if x["status"] == "ok")
+        log(f"  {day_key}: 분석 성공 {ok}개 / 전체 {len(day['videos'])}개")
+
+    prune_archive(archive)
     save_archive(archive, password)
-    ok = sum(1 for x in day["videos"] if x["status"] == "ok")
-    log(f"저장 완료: {day_key} 분석 성공 {ok}개 / 전체 {len(day['videos'])}개")
+    log("저장 완료")
 
 
 if __name__ == "__main__":
