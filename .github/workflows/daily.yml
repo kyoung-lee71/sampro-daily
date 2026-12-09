@@ -40,6 +40,8 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SITE_PASSWORD: ${{ secrets.SITE_PASSWORD }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          LOOKBACK_DAYS: "4"
           WINDOW_END: ${{ github.event.inputs.window_end }}
         run: python analyze.py
 
